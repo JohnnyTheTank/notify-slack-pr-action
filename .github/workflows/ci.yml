@@ -1,0 +1,149 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Lint, Typecheck, Test & Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint & format check
+        run: npm run lint
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Run unit & integration tests
+        run: npm run test
+
+      - name: Build bundle
+        run: npm run build
+
+      - name: Verify dist/ is up to date
+        run: |
+          if ! git diff --exit-code dist/; then
+            echo "::error::dist/ is out of date. Run 'npm run build' and commit the updated files."
+            exit 1
+          fi
+
+  action-e2e:
+    name: Action End-to-End Test
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Test empty pr-url skip
+        id: empty_pr
+        uses: ./
+        with:
+          webhook-url: ''
+          pr-url: ''
+          source-repo: 'my-org/my-tool'
+          target-repo: 'my-org/my-repo'
+
+      - name: Verify empty pr-url outputs
+        shell: bash
+        run: |
+          test "${{ steps.empty_pr.outputs.sent }}" = "false"
+          test -z "${{ steps.empty_pr.outputs.status-code }}"
+
+      - name: Test dry-run with Block Kit format
+        id: dry_run
+        uses: ./
+        with:
+          pr-url: 'https://github.com/my-org/my-repo/pull/123'
+          source-repo: 'my-org/my-tool'
+          target-repo: 'my-org/my-repo'
+          pr-title: 'Automated release PR'
+          author: 'octocat'
+          source-branch: 'release/v1.2'
+          target-branch: 'main'
+          labels: 'release, automated'
+          description: |
+            Line 1 with "quotes"
+            Line 2 with | pipe & ampersand
+          format: 'blocks'
+          dry-run: 'true'
+
+      - name: Verify dry-run outputs
+        shell: bash
+        run: |
+          test "${{ steps.dry_run.outputs.sent }}" = "false"
+          test -n "${{ steps.dry_run.outputs.message }}"
+
+      - name: Start local mock Slack webhook server
+        id: mock_server
+        shell: bash
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const http = require("node:http");
+            const server = http.createServer((req, res) => {
+              let body = "";
+              req.on("data", (c) => (body += c));
+              req.on("end", () => {
+                fs.writeFileSync("/tmp/slack-payload.json", body, "utf8");
+                res.writeHead(200, { "Content-Type": "text/plain" });
+                res.end("ok");
+              });
+            });
+            server.listen(18923, "127.0.0.1", () => {
+              fs.writeFileSync("/tmp/mock-ready", "1");
+            });
+          ' &
+          echo "pid=$!" >> "$GITHUB_OUTPUT"
+          for _ in $(seq 1 30); do
+            [ -f /tmp/mock-ready ] && break
+            sleep 0.1
+          done
+
+      - name: Send notification to local mock server
+        id: send_mock
+        uses: ./
+        with:
+          webhook-url: 'http://127.0.0.1:18923/webhook'
+          pr-url: 'https://github.com/my-org/my-repo/pull/42'
+          source-repo: 'my-org/my-tool'
+          target-repo: 'my-org/my-repo'
+          description: 'Includes "quotes" and works!'
+          write-summary: 'true'
+
+      - name: Verify delivered payload and stop mock server
+        if: always()
+        shell: bash
+        run: |
+          kill "${{ steps.mock_server.outputs.pid }}" 2>/dev/null || true
+          test "${{ steps.send_mock.outputs.sent }}" = "true"
+          test "${{ steps.send_mock.outputs.status-code }}" = "200"
+          node -e '
+            const fs = require("node:fs");
+            const payload = JSON.parse(fs.readFileSync("/tmp/slack-payload.json", "utf8"));
+            if (!payload.text.includes("`my-org/my-tool`") || !payload.text.includes("> Includes \"quotes\" and works!")) {
+              console.error("Unexpected payload:", payload);
+              process.exit(1);
+            }
+          '
